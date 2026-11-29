@@ -118,6 +118,15 @@ from ASMX 3.0 RC1's listing of the same lines (`asmx -l -C Z80`, or
 ---
     (("0000: 05 06 02 07 03 03") 7)
 
+### SET, the instruction and the pseudo-op
+
+```asm
+(def sp-lines (list "\tset\t7,a" "lbl\tset\t7,(hl)" "X\tset\t5" "\tdb\tX, lbl" "Y\tset\t3,a" "\tdb\tY"))
+(write (list (spec-asmx "Z80" sp-lines) (spec-symbol "Z80" sp-lines "Y")))
+```
+---
+    (("0000: CB FF CB FE 05 02 CB DF 06") 6)
+
 ### a label alone, and comments
 
 ```asm

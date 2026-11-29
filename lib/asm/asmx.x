@@ -22,19 +22,37 @@
 ;                Also WORD, DC.W, FDB
 ;   DS e         e bytes skipped, none written.  Also RMB, BLKB
 ;   END          the end: what follows is not read
+;   IF e, ELSIF e, ELSE, ENDIF
+;                the lines up to the next of these read only when chosen
+;   ERROR text   an error that says the rest of the line
+;   INCLUDE f    the lines of the file f read here; f may be quoted
+;   N MACRO p,...  and  MACRO N p,...
+;                the lines up to ENDM recorded as N, written later as an
+;                instruction: N a,...  In them each parameter's name, \1
+;                to \9, is its argument, \0 the count of them and \? a
+;                number of five digits that is new at each use.  ## joins
+;                what is either side of it.
+;
+; A word in the first column is a label, even IF or ENDIF.  An
+; instruction of the processor comes before a macro of the same name.
 ;
 ; asmx-assemble answers (CHUNKS SYMBOLS ERRORS).  A chunk is (ADDRESS
 ; BYTE ...), the bytes written at consecutive addresses, in the order the
 ; source writes them.  SYMBOLS is ((NAME . VALUE) ...) sorted by name, the
-; names in upper case.  An error is (LINE . MESSAGE); a line with one
-; writes what it can, its unknown values as 0.
+; names in upper case.  An error is (WHERE . MESSAGE), in the order of the
+; lines: WHERE the line's number, or (FILE . NUMBER) for a line of an
+; included file.  A line with an error writes what it can, its unknown
+; values as 0.  An error in a macro's lines is its use's.
 
 (module asm/asmx)
 (import x/type/list)
 (import x/type/str)
 (import x/type/dict)
+(import x/sys/gc)
+(import x/core/doors char->int str-byte-ref)
 (import lib-asm/opcodes opcode-rows opcode-cpus opcode-find opcode-encode opcode-spelling)
-(import asm/source source-lines line-number line-label line-op line-operands token-tag token-text token-op?)
+(import asm/source source-lines tokens-text line-number line-label line-op line-operands line-tokens line-rest-text
+        token-tag token-text token-upper token-op?)
 (import asm/expr expr-value text-bytes)
 
 (def %cpus
@@ -50,24 +68,34 @@
 
 ; --- the state of one assembly ---
 ;
-; A state is (PASS PC SYMBOLS SETS CHUNKS ERRORS LINE), each but SYMBOLS
-; and SETS (Dicts) a cell.  CHUNKS holds the chunks so far, newest first,
-; each with its bytes newest first.
+; A state is (PASS PC SYMBOLS SETS CHUNKS ERRORS WHERE MACROS SERIAL CALLS
+; READ).  SYMBOLS and SETS are Dicts both passes share; MACROS a Dict of
+; the pass's own; READ answers a file's text, or nil; the others are cells.
+; CHUNKS holds the chunks so far, newest first, each with its bytes newest
+; first.  WHERE is (FILE . NUMBER) of the line being read, FILE nil for the
+; text itself.  SERIAL counts the lines read, a macro's each time, so a
+; line has the same serial in both passes; CALLS counts macro uses.
 
 (def %state
-  (fn (_ pass symbols sets)
-    (list pass (pair 0 ()) symbols sets (pair () ()) (pair () ()) (pair 0 ()))))
+  (fn (_ pass symbols sets read)
+    (list pass (pair 0 ()) symbols sets (pair () ()) (pair () ()) (pair (pair () 0) ())
+          (Dict make) (pair 0 ()) (pair 0 ()) read)))
 
 (def %pass (fn (_ st) (first st)))
 (def %pc (fn (_ st) (first (st 1))))
 (def %pc! (fn (_ st v) (%set-first! (st 1) v)))
 (def %symbols (fn (_ st) (st 2)))
 (def %sets (fn (_ st) (st 3)))
+(def %where! (fn (_ st file n) (%set-first! (st 6) (pair file n))))
+(def %macros (fn (_ st) (st 7)))
+(def %serial (fn (_ st) (first (st 8))))
+(def %count! (fn (_ cell) (%set-first! cell (+ (first cell) 1))))
 
 (def %error!
   (fn (_ st message)
     (when (= (%pass st) 2)
-      (%set-first! (st 5) (pair (pair (first (st 6)) message) (first (st 5)))))))
+      (let ((w (first (st 6))))
+        (%set-first! (st 5) (pair (pair (if (null? (first w)) (rest w) w) message) (first (st 5))))))))
 
 (def %emit!
   (fn (_ st bytes)
@@ -92,7 +120,7 @@
 (def %env
   (fn (_ st)
     (fn (_ name)
-      (let ((k (Str8 upcase name)))
+      (let ((k name))
         (match ((or (str=? k "$") (str=? k ".")) (%pc st))
                (((%symbols st) has? k) ((%symbols st) get k))
                (#t (do (%error! st (Str8 append "Symbol '" k "' undefined")) ())))))))
@@ -107,18 +135,20 @@
 (def %value-or-nil
   (fn (_ st ts) (guard (e (do (%error! st e) ())) (expr-value ts (%env st)))))
 
-; SETS maps a SET name to #t and any other name to the line that first
-; defined it: a later line naming it again is an error and leaves the value.
+; SETS maps a SET name to #t and any other name to the serial of the line
+; that first defined it: another line naming it is an error and leaves the
+; value.  A label whose address differs in pass 2 keeps pass 1's.
 (def %define!
-  (fn (_ st name v set?)
-    (let ((k (Str8 upcase name)) (syms (%symbols st)) (sets (%sets st)) (line (first (st 6))))
-      (match (set? (do (sets set! k #t) (syms set! k v)))
-             ((not (sets has? k)) (do (sets set! k line) (syms set! k v)))
+  (fn (_ st name v kind)
+    (let ((k name) (syms (%symbols st)) (sets (%sets st)) (serial (%serial st)))
+      (match ((eq? kind 'set) (do (sets set! k #t) (syms set! k v)))
+             ((not (sets has? k)) (do (sets set! k serial) (syms set! k v)))
              ((eq? (sets get k) #t) (syms set! k v))
-             ((= (sets get k) line) (syms set! k v))
-             ((= (%pass st) 1)
-              (%set-first! (st 5) (pair (pair line (Str8 append "Symbol '" k "' multiply defined")) (first (st 5)))))
-             (#t ())))))
+             ((not (= (sets get k) serial))
+              (%error! st (Str8 append "Symbol '" k "' multiply defined")))
+             ((and (eq? kind 'label) (= (%pass st) 2) (not (= (syms get k) v)))
+              (%error! st "Phase error"))
+             (#t (syms set! k v))))))
 
 ; --- pseudo-ops ---
 
@@ -140,15 +170,18 @@
                  (text-bytes (token-text (first item)))
                  (rest item)))))
 
+; An empty item writes nothing, as ASMX does.
 (def %data
   (fn (_ st items size)
+    (when (null? items) (%error! st "Missing operand"))
     (List flat-map
       (fn (_ item)
-        (if (%quoted? item)
-          (let ((bs (%quoted-bytes item)))
-            (if (and (= size 2) (= (% (List length bs) 2) 1)) (List append bs (list 0)) bs))
-          (let ((v (%value st item)))
-            (if (= size 1) (list (& v 255)) (list (& v 255) (& (>> v 8) 255))))))
+        (match ((null? item) (do (%error! st "Missing operand") ()))
+               ((%quoted? item)
+                (let ((bs (%quoted-bytes item)))
+                  (if (and (= size 2) (= (% (List length bs) 2) 1)) (List append bs (list 0)) bs)))
+               (#t (let ((v (%value st item)))
+                     (if (= size 1) (list (& v 255)) (list (& v 255) (& (>> v 8) 255)))))))
       items)))
 
 (def %pseudo
@@ -158,33 +191,34 @@
     ("DS" . ds) ("RMB" . ds) ("BLKB" . ds)))
 
 (def %pseudo-of
-  (fn (_ op) (let ((hit (List find (fn (_ p) (str=? (first p) (%word op))) %pseudo))) (if (null? hit) () (rest hit)))))
+  (fn (_ op) (let ((hit (List find (fn (_ p) (str=? (first p) op)) %pseudo))) (if (null? hit) () (rest hit)))))
 
 (def %label-here!
-  (fn (_ st l) (unless (null? (line-label l)) (%define! st (line-label l) (%pc st) #f))))
+  (fn (_ st l) (unless (null? (line-label l)) (%define! st (line-label l) (%pc st) 'label))))
 
+; The first operand's tokens; nil, which reads as "Missing operand", when
+; there is none.
 (def %first-operand
-  (fn (_ st l) (if (null? (line-operands l)) (do (%error! st "Missing operand") ()) (first (line-operands l)))))
+  (fn (_ l) (if (null? (line-operands l)) () (first (line-operands l)))))
 
 ; Answers #f at END.
 (def %pseudo!
   (fn (_ st kind l)
     (match ((eq? kind 'end) #f)
            ((eq? kind 'org)
-            (do (%pc! st (%value st (%first-operand st l))) (%label-here! st l) #t))
+            (do (%pc! st (%value st (%first-operand l))) (%label-here! st l) #t))
            ((or (eq? kind 'equ) (eq? kind 'set))
             (do (if (null? (line-label l)) (%error! st "Missing label")
-                  (let ((v (%value-or-nil st (%first-operand st l))))
-                    (%define! st (line-label l) (if (null? v) 0 v) (eq? kind 'set))))
+                  (let ((v (%value-or-nil st (%first-operand l))))
+                    (%define! st (line-label l) (if (null? v) 0 v) kind)))
                 #t))
            ((eq? kind 'ds)
             (do (%label-here! st l)
-                (%pc! st (+ (%pc st) (%value st (%first-operand st l))))
+                (%pc! st (+ (%pc st) (%value st (%first-operand l))))
                 #t))
            (#t (do (%label-here! st l)
                    (%emit! st (%data st (line-operands l) (if (eq? kind 'db) 1 2)))
                    #t)))))
-
 ; --- instructions ---
 
 (def %paren-inner
@@ -204,7 +238,7 @@
 (def %name-word
   (fn (_ ts words)
     (if (and (pair? ts) (null? (rest ts)) (eq? (token-tag (first ts)) 'name))
-      (let ((w (Str8 upcase (token-text (first ts))))) (if (%member? w words) w ()))
+      (let ((w (token-upper (first ts)))) (if (%member? w words) w ()))
       ())))
 
 ; An operand as (PART VALUE-TOKENS): PART how the table spells it, the
@@ -218,7 +252,7 @@
              ((and (not (null? (%name-word (list (first inner)) (list "IX" "IY"))))
                    (pair? (rest inner))
                    (or (token-op? (first (rest inner)) "+") (token-op? (first (rest inner)) "-")))
-              (list (Str8 append "(" (Str8 upcase (token-text (first inner))) "#)") (rest inner)))
+              (list (Str8 append "(" (token-upper (first inner)) "#)") (rest inner)))
              (#t (list "(#)" inner))))))
 
 (def %intel-operand
@@ -271,59 +305,210 @@
                    (and (pair? s) (str=? (first s) op) (List any? (fn (_ c) (eq? c cpu)) (opcode-cpus row)))))
                (opcode-rows))))
 
+; --- macros ---
+;
+; A macro is (PARAMETERS LINES), the names in upper case.  While one is
+; being recorded the reader holds (NAME PARAMETERS LINES-NEWEST-FIRST).
+
+(def %names
+  (fn (_ l)
+    (List map (fn (_ t) (token-upper t))
+              (List filter (fn (_ t) (eq? (token-tag t) 'name)) (List flat-map (fn (_ i) i) (line-operands l))))))
+
+(def %macro-head
+  (fn (_ st l)
+    (let ((names (%names l)))
+      (match ((not (null? (line-label l))) (list (line-label l) names ()))
+             ((null? names) (do (%error! st "Missing macro name") (list "" () ())))
+             (#t (list (first names) (rest names) ()))))))
+
+; TEXT, one line long, as a line; an empty one when TEXT is.
+(def %one-line
+  (fn (_ text) (let ((ls (source-lines text))) (if (null? ls) (list 0 () () () ()) (first ls)))))
+
+(def %macro-end!
+  (fn (_ st rec l)
+    (let ((body (if (null? (line-label l)) (rec 2) (pair (%one-line (line-label l)) (rec 2)))))
+      ((%macros st) set! (first rec)
+                    (list (rec 1) (List reverse body))))))
+
+(def %pad5
+  (fn (self s) (if (< (Str8 length s) 5) (self (Str8 append "0" s)) s)))
+
+(def %blank-token? (fn (_ t) (eq? (token-tag t) 'blank)))
+
+; TOKENS with each ## and the blanks either side of it left out.
+(def %joined
+  (fn (self ts)
+    (match ((null? ts) ())
+           ((and (%blank-token? (first ts)) (pair? (rest ts)) (token-op? (first (rest ts)) "##")) (self (rest ts)))
+           ((token-op? (first ts) "##")
+            (self ((fn (drop xs) (if (and (pair? xs) (%blank-token? (first xs))) (drop (rest xs)) xs)) (rest ts))))
+           (#t (pair (first ts) (self (rest ts)))))))
+
+(def %nth-arg
+  (fn (_ args i) (if (and (>= i 1) (<= i (List length args))) (args (- i 1)) "")))
+
+(def %param-index
+  (fn (_ params text)
+    ((fn (self ps i) (match ((null? ps) 0) ((str=? (first ps) text) i) (#t (self (rest ps) (+ i 1)))))
+     params 1)))
+
+(def %backslash? (fn (_ t) (and (eq? (token-tag t) 'bad) (str=? (token-text t) "\\"))))
+
+; The text of a macro line's TOKENS with its parameters filled in.
+(def %fill
+  (fn (self ts params args id)
+    (match ((null? ts) ())
+           ((and (eq? (token-tag (first ts)) 'name) (> (%param-index params (token-upper (first ts))) 0))
+            (pair (%nth-arg args (%param-index params (token-upper (first ts)))) (self (rest ts) params args id)))
+           ((and (%backslash? (first ts)) (pair? (rest ts)) (eq? (token-tag (first (rest ts))) 'num))
+            (let ((s (token-text (first (rest ts)))))
+              (pair (if (str=? (Str8 sub 0 1 s) "0") (Str8 str (List length args)) (%nth-arg args (- (char->int (str-byte-ref s 0)) 48)))
+                    (pair (Str8 sub 1 (- (Str8 length s) 1) s) (self (rest (rest ts)) params args id)))))
+           ((and (%backslash? (first ts)) (pair? (rest ts)) (str=? (token-text (first (rest ts))) "?"))
+            (pair (%pad5 (Str8 str id)) (self (rest (rest ts)) params args id)))
+           (#t (pair (token-text (first ts)) (self (rest ts) params args id))))))
+
+(def %expand
+  (fn (_ st m l)
+    (let ((args (List map tokens-text (line-operands l))) (id (first (st 9))))
+      (%count! (st 9))
+      (when (> (List length args) (List length (first m))) (%error! st "Too many macro parameters"))
+      (List map (fn (_ b) (%one-line (Str join "" (%fill (%joined (line-tokens b)) (first m) args id))))
+                (m 1)))))
+
+; --- instructions and macro uses ---
+
+; SET is the Z80's instruction where its operands fit one, as SET 7,A,
+; and the pseudo-op otherwise.
+(def %instruction-set?
+  (fn (_ ctx op l)
+    (and (str=? op "SET")
+         (let ((ops (%operands (first ctx) (ctx 1) op (line-operands l))))
+           (not (null? (opcode-find (ctx 1) (first ctx) (%key op (List map first ops)))))))))
+
+; Answers #f at an END in a macro's lines.
 (def %instruction!
-  (fn (_ st cpu syntax l)
+  (fn (_ st ctx l)
     (%label-here! st l)
-    (let ((ops (%operands cpu syntax (line-op l) (line-operands l))))
-      (let ((row (opcode-find syntax cpu (%key (line-op l) (List map first ops)))))
-        (if (null? row)
-          (%error! st (if (%mnemonic? cpu syntax (line-op l)) "Illegal operand" (%illegal (line-op l))))
-          (let ((values (List map (fn (_ o) (%value st (first (rest o))))
-                                  (List filter (fn (_ o) (pair? (first (rest o)))) ops)))
-                (slots (%slots (opcode-spelling syntax row))))
-            (let ((size (List length (opcode-encode syntax row (List map (fn (_ v) 0) values)))))
-              (%emit! st (guard (e (do (%error! st e) ()))
-                           (opcode-encode syntax row (%relative st slots values (+ (%pc st) size))))))))))))
+    (let ((cpu (first ctx)) (syntax (ctx 1)) (op (line-op l)))
+      (let ((ops (%operands cpu syntax op (line-operands l))))
+        (let ((row (opcode-find syntax cpu (%key op (List map first ops)))) (m ((%macros st) get op)))
+          (match ((not (null? row))
+                  (let ((values (List map (fn (_ o) (%value st (first (rest o))))
+                                          (List filter (fn (_ o) (pair? (first (rest o)))) ops)))
+                        (slots (%slots (opcode-spelling syntax row))))
+                    (let ((size (List length (opcode-encode syntax row (List map (fn (_ v) 0) values)))))
+                      (%emit! st (guard (e (do (%error! st e) ()))
+                                   (opcode-encode syntax row (%relative st slots values (+ (%pc st) size)))))
+                      #t)))
+                 ((not (null? m)) (%lines! st (%expand st m l) (list cpu syntax (ctx 2) #f) () ()))
+                 (#t (do (%error! st (if (%mnemonic? cpu syntax op) "Illegal operand" (%illegal op))) #t))))))))
+
+; --- conditions ---
+;
+; Each open IF is on (its lines read), seek (none chosen yet), done (one
+; was chosen) or dead (inside lines not read), the innermost first.
+
+(def %active? (fn (_ conds) (or (null? conds) (eq? (first conds) 'on))))
+
+(def %true? (fn (_ st l) (not (= (%value st (%first-operand l)) 0))))
+
+(def %condition
+  (fn (_ st op l conds)
+    (match ((str=? op "IF") (pair (if (%active? conds) (if (%true? st l) 'on 'seek) 'dead) conds))
+           ((null? conds) (do (%error! st (Str8 append op " outside of IF block")) ()))
+           ((str=? op "ENDIF") (rest conds))
+           ((eq? (first conds) 'on) (pair 'done (rest conds)))
+           ((not (eq? (first conds) 'seek)) conds)
+           ((str=? op "ELSE") (pair 'on (rest conds)))
+           (#t (pair (if (%true? st l) 'on 'seek) (rest conds))))))
+
+(def %condition-ops (list "IF" "ELSIF" "ELSE" "ENDIF"))
 
 ; --- the passes ---
+;
+; CTX is (CPU SYNTAX FILE TRACK): TRACK #f for a macro's lines, which take
+; their use's place.
 
-(def %line!
-  (fn (_ st cpu syntax l)
-    (%set-first! (st 6) (line-number l))
-    (let ((op (line-op l)))
-      (match ((and (null? op) (pair? (line-operands l)))
+(def %include!
+  (fn (_ st ctx l)
+    (%label-here! st l)
+    (let ((item (%first-operand l)))
+      (let ((name (if (and (pair? item) (null? (rest item))
+                         (or (eq? (token-tag (first item)) 'str) (eq? (token-tag (first item)) 'chr)))
+                    (let ((s (token-text (first item)))) (Str8 sub 1 (- (Str8 length s) 2) s))
+                    (tokens-text item))))
+        (let ((text ((st 10) name)))
+          (if (null? text)
+            (do (%error! st (Str8 append "Unable to open INCLUDE file '" name "'")) #t)
+            (%lines! st (source-lines text) (list (first ctx) (ctx 1) name #t) () ())))))))
+
+; Lines read between collections.
+(def %collect-every 256)
+
+; One line: (GO CONDS RECORDING), GO #f at END.
+(def %step!
+  (fn (_ st ctx l conds rec)
+    (%count! (st 8))
+    ; x collects only where asked: the garbage of a few hundred lines at a time
+    (when (= (% (%serial st) %collect-every) 0) (Heap collect))
+    (when (ctx 3) (%where! st (ctx 2) (line-number l)))
+    (let ((op (if (null? (line-op l)) () (%word (line-op l)))))
+      (match ((pair? rec)
+              (if (and (not (null? op)) (str=? op "ENDM"))
+                (do (%macro-end! st rec l) (list #t conds ()))
+                (list #t conds (list (first rec) (rec 1) (pair l (rec 2))))))
+             ((and (not (null? op)) (%member? op %condition-ops)) (list #t (%condition st op l conds) ()))
+             ((not (%active? conds)) (list #t conds ()))
+             ((and (null? op) (pair? (line-operands l)))
               (do (%label-here! st l)
                   (%error! st (%illegal (token-text (first (first (line-operands l))))))
-                  #t))
-             ((null? op) (do (%label-here! st l) #t))
-             ((not (null? (%pseudo-of op))) (%pseudo! st (%pseudo-of op) l))
-             (#t (do (%instruction! st cpu syntax l) #t))))))
+                  (list #t conds ())))
+             ((null? op) (do (%label-here! st l) (list #t conds ())))
+             ((str=? op "MACRO") (list #t conds (%macro-head st l)))
+             ((str=? op "ENDM") (do (%error! st "ENDM without MACRO") (list #t conds ())))
+             ((str=? op "ERROR") (do (%label-here! st l) (%error! st (line-rest-text l)) (list #t conds ())))
+             ((str=? op "INCLUDE") (list (%include! st ctx l) conds ()))
+             ((and (not (null? (%pseudo-of op))) (not (%instruction-set? ctx op l))) (list (%pseudo! st (%pseudo-of op) l) conds ()))
+             (#t (list (%instruction! st ctx l) conds ()))))))
 
-(def %run
-  (fn (self st cpu syntax lines)
-    (when (and (pair? lines) (%line! st cpu syntax (first lines)))
-      (self st cpu syntax (rest lines)))))
+; What is still open when the lines stop, reported on the line after the
+; last one read.
+(def %unclosed!
+  (fn (_ st ctx last conds rec)
+    (when (ctx 3) (%where! st (ctx 2) (+ last 1)))
+    (when (pair? rec) (%error! st "Missing ENDM"))
+    (when (pair? conds) (%error! st "IF block without ENDIF"))))
+
+; Answers #f at END.
+(def %lines!
+  (fn (_ st lines ctx conds rec)
+    ((fn (self ls conds rec last)
+       (if (null? ls)
+         (do (%unclosed! st ctx last conds rec) #t)
+         (let ((r (%step! st ctx (first ls) conds rec)))
+           (if (first r)
+             (self (rest ls) (r 1) (r 2) (line-number (first ls)))
+             (do (%unclosed! st ctx (line-number (first ls)) (r 1) (r 2)) #f)))))
+     lines conds rec 0)))
 
 (def %sorted
   (fn (_ syms)
     (List map (fn (_ k) (pair k (syms get k)))
               (List sort (fn (_ a b) (Str8 <? a b)) (syms keys)))))
 
-; Errors in line order, a line's own in the order found.
-(def %by-line (fn (_ errors) (List sort-by first errors)))
-
-; TEXT assembled for CPU: (CHUNKS SYMBOLS ERRORS).
+; TEXT assembled for CPU: (CHUNKS SYMBOLS ERRORS).  READ answers the text
+; of a file INCLUDE names, as written, or nil when there is none.
 (def asmx-assemble
-  (fn (_ text cpu-name)
+  (fn (_ text cpu-name read)
     (let ((cpu (List find (fn (_ c) (str=? (first c) (Str8 upcase cpu-name))) %cpus)))
       (when (null? cpu) (error (Str8 append "asmx: no processor " cpu-name)))
-      (let ((lines (source-lines text)) (symbols (Dict make)) (sets (Dict make)))
-        (let ((one (%state 1 symbols sets)))
-          (%run one (cpu 1) (cpu 2) lines)
-          (let ((two (%state 2 symbols sets)))
-            (%run two (cpu 1) (cpu 2) lines)
-            (list (%chunks two)
-                  (%sorted symbols)
-                  (%by-line (List append (List reverse (first (one 5))) (List reverse (first (two 5))))))))))))
+      (let ((lines (source-lines text)) (symbols (Dict make)) (sets (Dict make)) (ctx (list (cpu 1) (cpu 2) () #t)))
+        (%lines! (%state 1 symbols sets read) lines ctx () ())
+        (let ((two (%state 2 symbols sets read)))
+          (%lines! two lines ctx () ())
+          (list (%chunks two) (%sorted symbols) (List reverse (first (two 5)))))))))
 
 (provide asm/asmx asmx-assemble)
