@@ -29,7 +29,7 @@
 (import x/type/list)
 (import x/type/str)
 (import x/core/doors char->int str-byte-ref)
-(import asm/source token-tag token-text token-op?)
+(import asm/source token-tag token-text token-upper token-op?)
 
 (def %levels
   (list (list "&" "&&" "|" "||" "^" "<<" ">>")
@@ -80,6 +80,7 @@
     (let ((n (char->int c)))
       (match ((and (>= n 48) (<= n 57)) (- n 48))
              ((and (>= n 65) (<= n 70)) (- n 55))
+             ((and (>= n 97) (<= n 102)) (- n 87))
              (#t 99)))))
 
 (def %digits
@@ -88,16 +89,18 @@
       (let ((d (%digit (str-byte-ref s i))))
         (if (>= d base) (error "Invalid number") (self s (+ i 1) end base (+ (* acc base) d)))))))
 
-(def %last (fn (_ s) (str-byte-ref s (- (Str8 length s) 1))))
+; A byte as a lower-case letter's code, so one compare reads either case.
+(def %lower (fn (_ c) (| (char->int c) 32)))
+(def %last (fn (_ s) (%lower (str-byte-ref s (- (Str8 length s) 1)))))
 
 (def expr-number
   (fn (_ text)
-    (let ((s (Str8 upcase text)) (n (Str8 length text)))
-      (match ((and (> n 2) (= (char->int (str-byte-ref s 1)) (char->int #\X))) (%digits s 2 n 16 0))
-             ((= (char->int (%last s)) (char->int #\H)) (%digits s 0 (- n 1) 16 0))
-             ((and (> n 1) (= (char->int (%last s)) (char->int #\B))) (%digits s 0 (- n 1) 2 0))
-             ((= (char->int (%last s)) (char->int #\O)) (%digits s 0 (- n 1) 8 0))
-             ((= (char->int (%last s)) (char->int #\D)) (%digits s 0 (- n 1) 10 0))
+    (let ((s text) (n (Str8 length text)))
+      (match ((and (> n 2) (= (%lower (str-byte-ref s 1)) (char->int #\x))) (%digits s 2 n 16 0))
+             ((= (%last s) (char->int #\h)) (%digits s 0 (- n 1) 16 0))
+             ((and (> n 1) (= (%last s) (char->int #\b))) (%digits s 0 (- n 1) 2 0))
+             ((= (%last s) (char->int #\o)) (%digits s 0 (- n 1) 8 0))
+             ((= (%last s) (char->int #\d)) (%digits s 0 (- n 1) 10 0))
              (#t (%digits s 0 n 10 0))))))
 
 ; --- quoted text ---
@@ -118,8 +121,8 @@
          (match ((>= i end) (List reverse acc))
                 ((not (= (char->int (str-byte-ref text i)) (char->int #\\))) (self (+ i 1) (pair (char->int (str-byte-ref text i)) acc)))
                 ((>= (+ i 1) end) (List reverse (pair 92 acc)))
-                ((and (= (char->int (Str8 ref (+ i 1) (Str8 upcase text))) (char->int #\X)) (< (+ i 3) end))
-                 (self (+ i 4) (pair (%digits (Str8 upcase text) (+ i 2) (+ i 4) 16 0) acc)))
+                ((and (= (%lower (str-byte-ref text (+ i 1))) (char->int #\x)) (< (+ i 3) end))
+                 (self (+ i 4) (pair (%digits text (+ i 2) (+ i 4) 16 0) acc)))
                 (#t (self (+ i 2) (pair (%escape (str-byte-ref text (+ i 1))) acc)))))
        1 ()))))
 
@@ -142,7 +145,7 @@
 (def %unary-word?
   (fn (_ t)
     (and (eq? (token-tag t) 'name)
-         (let ((w (Str8 upcase (token-text t)))) (or (str=? w "LOW") (str=? w "HIGH"))))))
+         (let ((w (token-upper t))) (or (str=? w "LOW") (str=? w "HIGH"))))))
 
 (def %unary-op? (fn (_ t) (List any? (fn (_ s) (token-op? t s)) (list "+" "-" "~" "!" "<" ">"))))
 
@@ -151,7 +154,7 @@
     (if (null? ts) (error "Missing operand")
       (let ((t (first ts)))
         (match ((%unary-op? t) (let ((r (self (rest ts) env))) (pair (%unary (token-text t) (first r)) (rest r))))
-               ((%unary-word? t) (let ((r (%level %levels (rest ts) env))) (pair (%unary (Str8 upcase (token-text t)) (first r)) (rest r))))
+               ((%unary-word? t) (let ((r (%level %levels (rest ts) env))) (pair (%unary (token-upper t) (first r)) (rest r))))
                ((token-op? t "(") (%expect ")" (%level %levels (rest ts) env)))
                ((token-op? t "[") (%expect "]" (%level %levels (rest ts) env)))
                ((token-op? t "*") (pair (env "$") (rest ts)))
@@ -161,7 +164,7 @@
                   (error "Invalid binary number")))
                ((eq? (token-tag t) 'num) (pair (expr-number (token-text t)) (rest ts)))
                ((or (eq? (token-tag t) 'chr) (eq? (token-tag t) 'str)) (pair (%chars (token-text t)) (rest ts)))
-               ((eq? (token-tag t) 'name) (pair (env (token-text t)) (rest ts)))
+               ((eq? (token-tag t) 'name) (pair (env (token-upper t)) (rest ts)))
                (#t (error (Str8 append "Unexpected " (token-text t)))))))))
 
 (def %binary-op

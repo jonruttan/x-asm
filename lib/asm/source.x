@@ -8,18 +8,22 @@
 ;
 ; One read of the whole text with a Lexer, then the tokens cut at each
 ; newline.  A token is (TAG TEXT): name, num, str (double-quoted), chr
-; (single-quoted), op, blank, or bad for a byte no rule reads.  A comment
-; runs from ; to the end of its line and is dropped.  AF' is one name.
+; (single-quoted), op, blank, comment (from ; to the end of the line), or
+; bad for a byte no rule reads.  A name is (name TEXT UPPER), its text in
+; upper case beside it.  AF' is one name.
 ;
-; A line is (NUMBER LABEL OP OPERANDS).  LABEL is the name in the first
-; column, a following : dropped; OP the next word, upper case, with = read
-; as EQU and := as SET; OPERANDS the tokens after it with blanks dropped,
+; A line is (NUMBER LABEL OP OPERANDS TOKENS): TOKENS all the line's
+; tokens as read, the others read with its comment left out.  LABEL is the
+; name in the first column, in upper case, a following : dropped; OP the
+; next word, upper case, with = read as EQU and := as SET; OPERANDS the
+; tokens after it with blanks dropped,
 ; cut at each comma outside parentheses and brackets.  A line with no word
 ; to be its OP keeps its tokens as OPERANDS, for the dialect to refuse.
 
 (module asm/source)
 (import x/type/list)
 (import x/type/str)
+(import x/type/dict)
 (import x/reader/lexer)
 
 (def %name-first (list (pair 65 90) (pair 97 122) "_@.$"))
@@ -28,11 +32,11 @@
 
 (def %ops
   (list "<<" ">>" "<=" ">=" "==" "!=" "&&" "||" ":="
-        "+" "-" "*" "/" "%" "&" "|" "^" "~" "!" "<" ">" "=" "(" ")" "[" "]" "," ":" "#"))
+        "+" "-" "*" "/" "%" "&" "|" "^" "~" "!" "<" ">" "=" "(" ")" "[" "]" "," ":" "#" "##"))
 
 (def %lexer
   (Lexer make
-    (list (Lexer until () ";" "\n" 'to-end)
+    (list (Lexer until 'comment ";" "\n" 'to-end)
           (Lexer table 'nl (list "\n"))
           (Lexer skip "\r")
           (Lexer quoted 'str 34 34 92)
@@ -47,6 +51,22 @@
 (def token-tag (fn (_ t) (first t)))
 (def token-text (fn (_ t) (first (rest t))))
 (def token-op? (fn (_ t text) (and (eq? (first t) 'op) (str=? (token-text t) text))))
+
+; A name's text in upper case, which it carries; any other token's text.
+(def token-upper (fn (_ t) (if (eq? (first t) 'name) (t 2) (token-text t))))
+
+; Each name with its upper case added, worked out once for each spelling:
+; Str8 upcase walks a string as a list.
+(def %uppers
+  (fn (_ ts)
+    (let ((seen (Dict make)))
+      (List map (fn (_ t)
+                  (if (eq? (first t) 'name)
+                    (let ((u (seen get (token-text t))))
+                      (list 'name (token-text t)
+                            (if (null? u) (let ((u (Str8 upcase (token-text t)))) (seen set! (token-text t) u) u) u)))
+                    t))
+                ts))))
 
 (def %blank? (fn (_ t) (eq? (first t) 'blank)))
 
@@ -73,7 +93,7 @@
 
 (def %op-word
   (fn (_ t)
-    (match ((eq? (first t) 'name) (Str8 upcase (token-text t)))
+    (match ((eq? (first t) 'name) (token-upper t))
            ((token-op? t "=") "EQU")
            ((token-op? t ":=") "SET")
            (#t ()))))
@@ -87,25 +107,51 @@
                      (list n label () (%split ts 0 () ()))
                      (list n label op (%split (List reject %blank? (rest ts)) 0 () ())))))))))
 
-(def %line
+(def %parse
   (fn (_ n ts)
     (match ((null? ts) (list n () () ()))
            ((eq? (first (first ts)) 'name)
             (let ((after (rest ts)))
-              (%body n (token-text (first ts))
+              (%body n (token-upper (first ts))
                      (if (and (pair? after) (token-op? (first after) ":")) (rest after) after))))
            (#t (%body n () ts)))))
+
+(def %line
+  (fn (_ n ts)
+    (List append (%parse n (List reject (fn (_ t) (eq? (first t) 'comment)) ts)) (list ts))))
 
 (def %number
   (fn (self lines n)
     (if (null? lines) () (pair (%line n (first lines)) (self (rest lines) (+ n 1))))))
 
+; Lines with the empty one after a final newline left out.
+(def %whole
+  (fn (_ lines)
+    (if (and (pair? lines) (null? (List reduce (fn (_ a b) b) lines))) (List take (- (List length lines) 1) lines) lines)))
+
 ; The lines of TEXT, numbered from 1.
-(def source-lines (fn (_ text) (%number (%cut (%lexer read-str text) () ()) 1)))
+(def source-lines (fn (_ text) (%number (%whole (%cut (%uppers (%lexer read-str text)) () ())) 1)))
+
+; TOKENS as the text they were read from.
+(def tokens-text (fn (_ ts) (Str join "" (List map token-text ts))))
 
 (def line-number (fn (_ l) (first l)))
 (def line-label (fn (_ l) (l 1)))
 (def line-op (fn (_ l) (l 2)))
 (def line-operands (fn (_ l) (l 3)))
+(def line-tokens (fn (_ l) (l 4)))
 
-(provide asm/source source-lines line-number line-label line-op line-operands token-tag token-text token-op?)
+; The text after the line's OP, blanks at either end left out.
+(def %after-op
+  (fn (self ts op)
+    (match ((null? ts) ())
+           ((and (eq? (first (first ts)) 'name) (str=? (token-upper (first ts)) op)) (rest ts))
+           (#t (self (rest ts) op)))))
+
+(def line-rest-text
+  (fn (_ l)
+    (let ((after (%after-op (if (null? (line-label l)) (line-tokens l) (rest (line-tokens l))) (line-op l))))
+      (tokens-text (List reverse (%drop-blanks (List reverse (%drop-blanks after))))))))
+
+(provide asm/source source-lines tokens-text line-number line-label line-op line-operands line-tokens line-rest-text
+         token-tag token-text token-upper token-op?)

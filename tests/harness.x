@@ -11,7 +11,9 @@
 ;
 ; spec-asmx assembles LINES (a list of strings, one a line) and answers
 ; each chunk as "ADDR: BB BB ...", in hex as an ASMX listing shows it, then
-; each error as (LINE . MESSAGE).  spec-symbol answers one symbol's value.
+; each error as (WHERE . MESSAGE).  spec-asmx-files does the same with
+; FILES, ((NAME LINE ...) ...), for INCLUDE to read.  spec-symbol answers
+; one symbol's value.
 (import x/type/list)
 (import x/type/str)
 (import asm/asmx asmx-assemble)
@@ -22,15 +24,23 @@
 
 (def %spec-text (fn (_ lines) (Str join "" (List map (fn (_ l) (Str8 append l "\n")) lines))))
 
-(def spec-asmx
-  (fn (_ cpu lines)
-    (let ((r (asmx-assemble (%spec-text lines) cpu)))
+(def %spec-reader
+  (fn (_ files)
+    (fn (_ name)
+      (let ((hit (List find (fn (_ f) (str=? (first f) name)) files)))
+        (if (null? hit) () (%spec-text (rest hit)))))))
+
+(def spec-asmx-files
+  (fn (_ cpu lines files)
+    (let ((r (asmx-assemble (%spec-text lines) cpu (%spec-reader files))))
       (List append
         (List map (fn (_ c) (Str8 append (%spec-hex4 (first c)) ": " (Str join " " (List map %spec-hex2 (rest c)))))
                   (first r))
         (r 2)))))
 
+(def spec-asmx (fn (_ cpu lines) (spec-asmx-files cpu lines ())))
+
 (def spec-symbol
   (fn (_ cpu lines name)
-    (let ((hit (List find (fn (_ s) (str=? (first s) name)) ((asmx-assemble (%spec-text lines) cpu) 1))))
+    (let ((hit (List find (fn (_ s) (str=? (first s) name)) ((asmx-assemble (%spec-text lines) cpu (%spec-reader ())) 1))))
       (if (null? hit) () (rest hit)))))
