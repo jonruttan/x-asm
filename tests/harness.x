@@ -44,3 +44,15 @@
   (fn (_ cpu lines name)
     (let ((hit (List find (fn (_ s) (str=? (first s) name)) ((asmx-assemble (%spec-text lines) cpu (%spec-reader ())) 1))))
       (if (null? hit) () (rest hit)))))
+
+(import asm/hex asm-hex)
+
+; HEX text as its records, a string each, the newlines left out.
+(def spec-records
+  (fn (_ text) (List reject (fn (_ s) (= (Str8 length s) 0)) (Str8 split "\n" text))))
+
+; LINES assembled for CPU, as Intel HEX records.
+(def spec-hex
+  (fn (_ cpu lines)
+    (let ((r (asmx-assemble (%spec-text lines) cpu (%spec-reader ()))))
+      (spec-records (asm-hex (first r) (r 3))))))
