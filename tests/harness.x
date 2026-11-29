@@ -9,27 +9,28 @@
 ; The bundle kit's generator writes tests/lib/harness.gen.x: the dialect
 ; bundle.xon declares, the bundle's lib/ on the import path, then this file.
 ;
-; spec-asm answers the bytes of one instruction, found by its key.
-; spec-page counts the one-byte opcodes a processor has: every first byte
-; that is not one of the Z80's prefixes.
+; spec-asmx assembles LINES (a list of strings, one a line) and answers
+; each chunk as "ADDR: BB BB ...", in hex as an ASMX listing shows it, then
+; each error as (LINE . MESSAGE).  spec-symbol answers one symbol's value.
 (import x/type/list)
-(import x/type/dict)
-(import asm/opcodes opcode-rows opcode-cpus opcode-spelling opcode-bytes opcode-key opcode-find opcode-encode)
+(import x/type/str)
+(import asm/asmx asmx-assemble)
 
-(def spec-asm
-  (fn (_ syntax cpu key . values)
-    (let ((row (opcode-find syntax cpu key)))
-      (if (null? row) 'none (opcode-encode syntax row values)))))
+(def %spec-digits "0123456789ABCDEF")
+(def %spec-hex2 (fn (_ b) (Str8 append (Str8 sub (>> b 4) 1 %spec-digits) (Str8 sub (& b 15) 1 %spec-digits))))
+(def %spec-hex4 (fn (_ w) (Str8 append (%spec-hex2 (& (>> w 8) 255)) (%spec-hex2 (& w 255)))))
 
-(def spec-page
-  (fn (_ cpu)
-    (let ((seen (Dict make)))
-      (List for-each
-        (fn (_ row)
-          (let ((b (first (opcode-bytes row))))
-            (match ((not (List includes? cpu (opcode-cpus row))) ())
-                   ((pair? b) (List for-each (fn (_ k) (seen set! (| (first b) (<< k (b 2))) #t)) (List range 0 8)))
-                   ((List includes? b (list 0xcb 0xdd 0xed 0xfd)) ())
-                   (#t (seen set! b #t)))))
-        (opcode-rows))
-      (List length (seen keys)))))
+(def %spec-text (fn (_ lines) (Str join "" (List map (fn (_ l) (Str8 append l "\n")) lines))))
+
+(def spec-asmx
+  (fn (_ cpu lines)
+    (let ((r (asmx-assemble (%spec-text lines) cpu)))
+      (List append
+        (List map (fn (_ c) (Str8 append (%spec-hex4 (first c)) ": " (Str join " " (List map %spec-hex2 (rest c)))))
+                  (first r))
+        (r 2)))))
+
+(def spec-symbol
+  (fn (_ cpu lines name)
+    (let ((hit (List find (fn (_ s) (str=? (first s) name)) ((asmx-assemble (%spec-text lines) cpu) 1))))
+      (if (null? hit) () (rest hit)))))
