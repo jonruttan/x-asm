@@ -1,0 +1,10 @@
+; bundle.xon -- what this bundle is.
+
+(name "asm")
+
+; Self-contained: this bundle depends on nothing but the platform.
+;
+; Helium: an opcode is a few integers, and nothing here needs the tower.
+(dialect he)
+
+(requires-release "v0.66.0")
