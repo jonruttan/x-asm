@@ -8,4 +8,7 @@
 (requires-release "v0.66.0")
 
 ; The instruction table, from the library.
-(requires-bundle "lib-asm" "v0.1.0" "jonruttan/x-lib-asm")
+(requires-bundle "lib-asm" "v0.2.0" "jonruttan/x-lib-asm")
+
+; `x -l asm` boots the module asm/run.
+(entry run)

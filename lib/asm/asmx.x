@@ -21,7 +21,8 @@
 ;   DW e,...     words, low byte first; a string is its bytes, made even.
 ;                Also WORD, DC.W, FDB
 ;   DS e         e bytes skipped, none written.  Also RMB, BLKB
-;   END          the end: what follows is not read
+;   END [e]      the end: what follows is not read.  e is the start
+;                address
 ;   IF e, ELSIF e, ELSE, ENDIF
 ;                the lines up to the next of these read only when chosen
 ;   ERROR text   an error that says the rest of the line
@@ -36,7 +37,8 @@
 ; A word in the first column is a label, even IF or ENDIF.  An
 ; instruction of the processor comes before a macro of the same name.
 ;
-; asmx-assemble answers (CHUNKS SYMBOLS ERRORS).  A chunk is (ADDRESS
+; asmx-assemble answers (CHUNKS SYMBOLS ERRORS START), START the value
+; END gives, nil when no END gives one.  A chunk is (ADDRESS
 ; BYTE ...), the bytes written at consecutive addresses, in the order the
 ; source writes them.  SYMBOLS is ((NAME . VALUE) ...) sorted by name, the
 ; names in upper case.  An error is (WHERE . MESSAGE), in the order of the
@@ -69,7 +71,7 @@
 ; --- the state of one assembly ---
 ;
 ; A state is (PASS PC SYMBOLS SETS CHUNKS ERRORS WHERE MACROS SERIAL CALLS
-; READ).  SYMBOLS and SETS are Dicts both passes share; MACROS a Dict of
+; READ START).  SYMBOLS and SETS are Dicts both passes share; MACROS a Dict of
 ; the pass's own; READ answers a file's text, or nil; the others are cells.
 ; CHUNKS holds the chunks so far, newest first, each with its bytes newest
 ; first.  WHERE is (FILE . NUMBER) of the line being read, FILE nil for the
@@ -79,7 +81,7 @@
 (def %state
   (fn (_ pass symbols sets read)
     (list pass (pair 0 ()) symbols sets (pair () ()) (pair () ()) (pair (pair () 0) ())
-          (Dict make) (pair 0 ()) (pair 0 ()) read)))
+          (Dict make) (pair 0 ()) (pair 0 ()) read (pair () ()))))
 
 (def %pass (fn (_ st) (first st)))
 (def %pc (fn (_ st) (first (st 1))))
@@ -204,7 +206,8 @@
 ; Answers #f at END.
 (def %pseudo!
   (fn (_ st kind l)
-    (match ((eq? kind 'end) #f)
+    (match ((eq? kind 'end)
+            (do (unless (null? (%first-operand l)) (%set-first! (st 11) (%value st (%first-operand l)))) #f))
            ((eq? kind 'org)
             (do (%pc! st (%value st (%first-operand l))) (%label-here! st l) #t))
            ((or (eq? kind 'equ) (eq? kind 'set))
@@ -509,6 +512,6 @@
         (%lines! (%state 1 symbols sets read) lines ctx () ())
         (let ((two (%state 2 symbols sets read)))
           (%lines! two lines ctx () ())
-          (list (%chunks two) (%sorted symbols) (List reverse (first (two 5)))))))))
+          (list (%chunks two) (%sorted symbols) (List reverse (first (two 5))) (first (two 11))))))))
 
 (provide asm/asmx asmx-assemble)
