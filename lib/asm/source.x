@@ -6,11 +6,13 @@
 ; @copyright 2026 Jon Ruttan
 ; @license MIT No Attribution (MIT-0)
 ;
-; One read of the whole text with a Lexer, then the tokens cut at each
-; newline.  A token is (TAG TEXT): name, num, str (double-quoted), chr
-; (single-quoted), op, blank, comment (from ; to the end of the line), or
-; bad for a byte no rule reads.  A name is (name TEXT UPPER), its text in
-; upper case beside it.  AF' is one name.
+; The text cut at each newline, and each line read on its own with a
+; Lexer.  x collects only where asked, so the reader collects every few
+; hundred lines: what it holds at once is the lines so far, not the
+; garbage of reading the whole text.  A token is (TAG TEXT): name, num,
+; str (double-quoted), chr (single-quoted), op, blank, comment (from ; to
+; the end of the line), or bad for a byte no rule reads.  A name is
+; (name TEXT UPPER), its text in upper case beside it.  AF' is one name.
 ;
 ; A line is (NUMBER LABEL OP OPERANDS TOKENS): TOKENS all the line's
 ; tokens as read, the others read with its comment left out.  LABEL is the
@@ -24,6 +26,7 @@
 (import x/type/list)
 (import x/type/str)
 (import x/type/dict)
+(import x/sys/gc)
 (import x/reader/lexer)
 
 (def %name-first (list (pair 65 90) (pair 97 122) "_@.$"))
@@ -37,7 +40,6 @@
 (def %lexer
   (Lexer make
     (list (Lexer until 'comment ";" "\n" 'to-end)
-          (Lexer table 'nl (list "\n"))
           (Lexer skip "\r")
           (Lexer quoted 'str 34 34 92)
           (Lexer quoted 'chr 39 39 92)
@@ -55,27 +57,19 @@
 ; A name's text in upper case, which it carries; any other token's text.
 (def token-upper (fn (_ t) (if (eq? (first t) 'name) (t 2) (token-text t))))
 
-; Each name with its upper case added, worked out once for each spelling:
-; Str8 upcase walks a string as a list.
+; Each name with its upper case added, worked out once for each spelling
+; in SEEN, a Dict the lines share: Str8 upcase walks a string as a list.
 (def %uppers
-  (fn (_ ts)
-    (let ((seen (Dict make)))
-      (List map (fn (_ t)
-                  (if (eq? (first t) 'name)
-                    (let ((u (seen get (token-text t))))
-                      (list 'name (token-text t)
-                            (if (null? u) (let ((u (Str8 upcase (token-text t)))) (seen set! (token-text t) u) u) u)))
-                    t))
-                ts))))
+  (fn (_ ts seen)
+    (List map (fn (_ t)
+                (if (eq? (first t) 'name)
+                  (let ((u (seen get (token-text t))))
+                    (list 'name (token-text t)
+                          (if (null? u) (let ((u (Str8 upcase (token-text t)))) (seen set! (token-text t) u) u) u)))
+                  t))
+              ts)))
 
 (def %blank? (fn (_ t) (eq? (first t) 'blank)))
-
-; The tokens of each line, newest line first while reading.
-(def %cut
-  (fn (self ts line lines)
-    (match ((null? ts) (List reverse (pair (List reverse line) lines)))
-           ((eq? (first (first ts)) 'nl) (self (rest ts) () (pair (List reverse line) lines)))
-           (#t (self (rest ts) (pair (first ts) line) lines)))))
 
 (def %drop-blanks (fn (self ts) (if (and (pair? ts) (%blank? (first ts))) (self (rest ts)) ts)))
 
@@ -120,17 +114,23 @@
   (fn (_ n ts)
     (List append (%parse n (List reject (fn (_ t) (eq? (first t) 'comment)) ts)) (list ts))))
 
-(def %number
-  (fn (self lines n)
-    (if (null? lines) () (pair (%line n (first lines)) (self (rest lines) (+ n 1))))))
+; Lines read between collections.
+(def %collect-every 256)
 
-; Lines with the empty one after a final newline left out.
-(def %whole
-  (fn (_ lines)
-    (if (and (pair? lines) (null? (List reduce (fn (_ a b) b) lines))) (List take (- (List length lines) 1) lines) lines)))
-
-; The lines of TEXT, numbered from 1.
-(def source-lines (fn (_ text) (%number (%whole (%cut (%uppers (%lexer read-str text)) () ())) 1)))
+; The lines of TEXT, numbered from 1, the empty one after a final newline
+; left out.
+(def source-lines
+  (fn (_ text)
+    (let ((seen (Dict make)))
+      ((fn (self texts n lines)
+         (if (null? texts)
+           (List reverse lines)
+           (let ((ts (%uppers (%lexer read-str (first texts)) seen)))
+             (when (= (% n %collect-every) 0) (Heap collect))
+             (if (and (null? ts) (null? (rest texts)))
+               (List reverse lines)
+               (self (rest texts) (+ n 1) (pair (%line n ts) lines))))))
+       (Str8 split "\n" text) 1 ()))))
 
 ; TOKENS as the text they were read from.
 (def tokens-text (fn (_ ts) (Str join "" (List map token-text ts))))
