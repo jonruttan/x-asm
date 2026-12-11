@@ -5,7 +5,7 @@
 ; Helium: an opcode is a few integers, and nothing here needs the tower.
 (dialect he)
 
-(requires-release "v0.68.0")
+(requires-release "v0.69.0")
 
 ; The instruction table, from the library.
 (requires-bundle "lib-asm" "v0.2.0" "jonruttan/x-lib-asm")
