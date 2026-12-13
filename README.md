@@ -23,6 +23,9 @@ It is being built. What is here now:
 - **`asm/cli`**: the command line.
 - **`asm/source`**: a source text as lines of tokens.
 - **`asm/expr`**: an operand's value.
+- **`asm/syntax`**: the highlighting grammar, for `.asm`, `.z80`, `.a80`
+  and `.mac` files: labels, mnemonics of both spellings, directives,
+  registers, numbers, strings and comments.
 
 The instructions and the HEX records come from `lib-asm/opcodes` and
 `lib-asm/ihex` in [x-lib-asm](https://github.com/jonruttan/x-lib-asm).

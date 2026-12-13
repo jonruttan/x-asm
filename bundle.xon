@@ -12,3 +12,7 @@
 
 ; `x -l asm` boots the module asm/run.
 (entry run)
+
+; The assembly grammar, for any process that colours a file: asm/syntax
+; imports x-lang libraries and asm/source only.
+(grammar asm (module asm/syntax) (files ".asm" ".ASM" ".z80" ".Z80" ".a80" ".A80" ".mac" ".MAC"))
