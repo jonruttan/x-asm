@@ -132,6 +132,10 @@
                (self (rest texts) (+ n 1) (pair (%line n ts) lines))))))
        (Str8 split "\n" text) 1 ()))))
 
+; The tokens of TEXT, one line, as source-lines reads them: names without
+; their upper case.
+(def source-tokens (fn (_ text) (%lexer read-str text)))
+
 ; TOKENS as the text they were read from.
 (def tokens-text (fn (_ ts) (Str join "" (List map token-text ts))))
 
@@ -153,5 +157,5 @@
     (let ((after (%after-op (if (null? (line-label l)) (line-tokens l) (rest (line-tokens l))) (line-op l))))
       (tokens-text (List reverse (%drop-blanks (List reverse (%drop-blanks after))))))))
 
-(provide asm/source source-lines tokens-text line-number line-label line-op line-operands line-tokens line-rest-text
+(provide asm/source source-lines source-tokens tokens-text line-number line-label line-op line-operands line-tokens line-rest-text
          token-tag token-text token-upper token-op?)
